@@ -127,6 +127,7 @@ class DeepResearchEngine:
             # 初始队列：子任务感知的短query
             search_queue = self._build_initial_queries(report.query, task.description)
             used_queries = set()
+            queued_queries = set(search_queue)
             attempt_count = 0
             max_attempts = 6
             # 连续失败计数（用于触发 query 改写）
@@ -140,14 +141,16 @@ class DeepResearchEngine:
                     )
                     print(f"  [队列为空] 生成备用搜索词: {fallback}")
                     for q in fallback:
-                        if q not in used_queries:
+                        if q not in used_queries and q not in queued_queries:
                             search_queue.append(q)
+                            queued_queries.add(q)
                     if not search_queue:
                         print(f"  [警告] 所有备用词已用完，退出循环")
                         break
                     continue  # 回到开头取队首
 
                 query = search_queue.pop(0)
+                queued_queries.discard(query)
                 print(f"  [队列] 取出: '{query}', 剩余: {len(search_queue)}")
                 if query in used_queries:
                     continue  # 已搜过，跳过，直接回到开头补队列
@@ -165,7 +168,7 @@ class DeepResearchEngine:
                     await self._extend_queue_with_corrective_queries(
                         search_queue, query, report.query, task.description,
                         self._make_empty_reflection_result(),
-                        [], attempt_count, used_queries
+                        [], attempt_count, used_queries, queued_queries
                     )
                     continue
 
@@ -179,7 +182,10 @@ class DeepResearchEngine:
                 search_results = await asyncio.gather(*fetch_tasks)
 
                 # 只保留真正有效的（字数多）
-                valid_results = [r for r in search_results if r.word_count > 100]
+                valid_results = [
+                    r for r in search_results
+                    if r.word_count > 100 and r.is_verified
+                ]
                 print(f"  → 有效结果: {len(valid_results)}/{len(search_results)}")
 
                 if valid_results:
@@ -193,9 +199,7 @@ class DeepResearchEngine:
 
                 # ---- 反思：只对有效结果做评估 ----
                 print(f"  [反思] 开始调用反思引擎...")
-                refl = await self._reflect_on_valid_results(
-                    task, valid_results, report.query
-                )
+                refl = await self._reflect_on_valid_results(task, report.query)
                 print(f"  [反思] passed={refl.passed}, sufficiency={refl.sufficiency:.2f}, "
                       f"missing={refl.missing_aspects[:2]}")
                 print(f"\n  [反思] {refl.assessment[:80]}")
@@ -207,7 +211,7 @@ class DeepResearchEngine:
                         print(f"  ★ 记录成功搜索词: '{query}'")
 
                 # ---- 完成判定（多维） ----
-                if self._is_task_complete(task, attempt_count, valid_results):
+                if self._is_task_complete(task, attempt_count):
                     total_words = sum(r.word_count for r in task.search_results)
                     print(f"\n  ✓ 子任务完成 (尝试={attempt_count}, 有效素材={total_words}字)")
                     task.status = TaskStatus.COMPLETED
@@ -217,7 +221,7 @@ class DeepResearchEngine:
                 consecutive_failures = 0 if refl.passed else consecutive_failures + 1
                 await self._extend_queue_with_corrective_queries(
                     search_queue, query, report.query, task.description,
-                    refl, search_results, attempt_count, used_queries
+                    refl, search_results, attempt_count, used_queries, queued_queries
                 )
                 print(f"  [纠错] 队列长度: {len(search_queue)}, 连续失败: {consecutive_failures}")
 
@@ -231,7 +235,7 @@ class DeepResearchEngine:
                 task.status = TaskStatus.COMPLETED
 
     async def _reflect_on_valid_results(
-        self, task: SubTask, valid_results: list, original_query: str
+        self, task: SubTask, original_query: str
     ) -> ReflectionResult:
         """
         只对有效结果进行反思评估。
@@ -243,7 +247,7 @@ class DeepResearchEngine:
             id=task.id,
             description=task.description,
             status=TaskStatus.IN_PROGRESS,
-            search_results=list(valid_results),
+            search_results=[r for r in task.search_results if r.word_count > 100],
         )
 
         result = await self.reflector.reflect(temp_task, original_query)
@@ -285,7 +289,7 @@ class DeepResearchEngine:
         return [person_name, f"{person_name} 背景"]
 
     def _is_task_complete(
-        self, task: SubTask, attempt_count: int, valid_results: list
+        self, task: SubTask, attempt_count: int
     ) -> bool:
         """
         多维完成判定（严格版）：
@@ -383,6 +387,7 @@ class DeepResearchEngine:
         results: list,
         attempt: int,
         used_queries: set,
+        queued_queries: set,
     ):
         """根据结构化反思结果，添加真正的纠错搜索词"""
         # 生成新查询词（async）
@@ -396,9 +401,9 @@ class DeepResearchEngine:
 
         added = 0
         for q in new_queries:
-            if q not in used_queries:
+            if q not in used_queries and q not in queued_queries:
                 queue.append(q)
-                used_queries.add(q)
+                queued_queries.add(q)
                 added += 1
 
         print(f"    [纠错] 生成 {added} 个新搜索词（基于反思诊断）")

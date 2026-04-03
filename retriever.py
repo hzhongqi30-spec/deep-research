@@ -1,6 +1,6 @@
 """
-检索引擎 - 基于 Wikipedia REST API + Firecrawl
-架构：Wikipedia Search API (URL发现) → Wikipedia REST API (正文抓取) → Firecrawl (其他站点)
+检索引擎 - 基于 SearXNG + Firecrawl 本地部署
+架构：SearXNG (URL发现) → Firecrawl (内容抓取)
 """
 import asyncio
 import httpx
@@ -19,7 +19,7 @@ DOMAIN_SCORE = {
     "zh.wikipedia.org": 10,
     "wikidata.org": 9,
     "baike.baidu.com": 8,
-    "baike.eastday.com": 7,  # 百度百科镜像
+    "baike.eastday.com": 7,
     "wikiwand.com": 7,
     # 权威媒体 / 新闻
     "xinhua.net": 7,
@@ -31,14 +31,14 @@ DOMAIN_SCORE = {
     "163.com": 5,
     "thepaper.cn": 6,
     "jiemian.com": 6,
-    "qq.com": 5,           # 腾讯网
-    "ifeng.com": 5,        # 凤凰网
-    "yy.com": 4,           # 歪阅
-    "tophant.com": 7,      # 天眼查
+    "qq.com": 5,
+    "ifeng.com": 5,
+    "yy.com": 4,
+    "tophant.com": 7,
     "tiwiki.com": 6,
     "askci.com": 6,
     "csdn.net": 5,
-    "zhihu.com": 2,        # 降权：内容质量不稳定
+    "zhihu.com": 2,
     "zhuanlan.zhihu.com": 2,
     "weibo.com": 2,
     "xiaohongshu.com": 1,
@@ -59,7 +59,58 @@ class RetrievalEngine:
         self.max_deep_search = settings.MAX_DEEP_SEARCH_PER_SUBTASK
         self.saturation_threshold = settings.SATURATION_THRESHOLD
         self.firecrawl_key = settings.FIRECRAWL_API_KEY
+        self.firecrawl_base_url = settings.FIRECRAWL_BASE_URL
+        self.searxng_base_url = settings.SEARXNG_BASE_URL
+        self.proxy = settings.GLOBAL_PROXY
         self.query_history: dict[str, int] = {}
+
+    def _should_bypass_proxy(self, url: str) -> bool:
+        """本地服务请求不走系统代理，避免 localhost / VPN 干扰。"""
+        try:
+            host = (urlparse(url).hostname or "").lower()
+        except Exception:
+            return False
+
+        local_hosts = {
+            "localhost",
+            "127.0.0.1",
+            "0.0.0.0",
+            "host.docker.internal",
+            "firecrawl",
+            "playwright-service",
+            "redis",
+            "rabbitmq",
+            "nuq-postgres",
+            "searxng",
+        }
+        if host in local_hosts:
+            return True
+
+        if host.startswith("192.168.") or host.startswith("10.") or host.startswith("172."):
+            return True
+
+        return False
+
+    def _build_client(
+        self,
+        timeout: int | float,
+        *,
+        headers: Optional[dict] = None,
+        target_url: Optional[str] = None,
+    ) -> httpx.AsyncClient:
+        """
+        统一创建 HTTP 客户端。
+        - 本地 Firecrawl / SearXNG：禁用 env proxy，也不走 GLOBAL_PROXY
+        - 外部站点：仅使用 config.GLOBAL_PROXY，不继承 shell 代理环境
+        """
+        bypass_proxy = bool(target_url and self._should_bypass_proxy(target_url))
+        proxy = None if bypass_proxy else self.proxy
+        return httpx.AsyncClient(
+            timeout=timeout,
+            headers=headers,
+            trust_env=False,
+            proxy=proxy,
+        )
 
     def _get_domain_score(self, url: str) -> int:
         """获取 URL 对应的域名质量分数"""
@@ -82,41 +133,45 @@ class RetrievalEngine:
     async def search(self, query: str, num_results: int = 8) -> list[SearchResult]:
         """
         URL 发现策略（多源扩展）：
-        1. Wikipedia Search API（英文 + 中文，获取真实词条 URL）
-        2. 直接子话题 URL（根据 query 关键词直接添加已知相关 Wikipedia 页面）
-        3. Wikipedia 子话题扩展（用 query 变体发现子主题页面）
-        4. Wikipedia 多语言 URL（仅补充缺失语言，不重复主文章）
+        1. SearXNG 搜索（优先）
+        2. SearXNG 子话题扩展
         """
         results = []
 
-        # 策略1: Wikipedia Search API（获取真实词条标题，避免 URL 构造错误）
-        wiki_api_results = await self._search_wikipedia_api(query, num_results)
+        # 策略1: SearXNG 搜索（优先）
+        print(f"  [URL发现] 启用 SearXNG 搜索...")
+        searxng_results = await self._search_with_searxng(query, query.split()[0] if query.split() else query)
+        results.extend(searxng_results)
 
-        # 记录 API 已发现的语言+主文章标识
-        api_domains = {self._get_domain_name(r.source_url) for r in wiki_api_results}
-        seen_urls = {r.source_url for r in wiki_api_results}
+        # SearXNG 不可用时，回退到 Wikipedia API，至少保证主条目发现能力
+        if not results:
+            print(f"  [URL发现] SearXNG 无结果，回退到 Wikipedia API...")
+            wiki_results = await self._search_wikipedia_api(query, num_results)
+            results.extend(wiki_results)
 
-        results.extend(wiki_api_results)
+        # 记录已发现的 URL
+        seen_urls = {r.source_url for r in results}
 
-        # 策略2: 直接子话题 URL（根据关键词直接添加已知相关 Wikipedia 页面）
-        direct_results = await self._build_direct_subtopic_urls(query, seen_urls)
-        for r in direct_results:
-            results.append(r)
-            seen_urls.add(r.source_url)
+        if searxng_results:
+            # 策略2: SearXNG 子话题扩展
+            subtopic_results = await self._search_searxng_subtopics(query, num_results)
+            for r in subtopic_results:
+                if r.source_url not in seen_urls:
+                    results.append(r)
+                    seen_urls.add(r.source_url)
+        else:
+            # SearXNG 不可达时，用 Wikipedia 子话题 / 主词条 URL 做保底发现
+            direct_results = await self._build_direct_subtopic_urls(query, seen_urls)
+            for r in direct_results:
+                if r.source_url not in seen_urls:
+                    results.append(r)
+                    seen_urls.add(r.source_url)
 
-        # 策略3: Wikipedia 子话题扩展（用 query 变体发现相关子页面）
-        subtopic_results = await self._search_wikipedia_subtopics(query, num_results)
-        for r in subtopic_results:
-            if r.source_url not in seen_urls:
-                results.append(r)
-                seen_urls.add(r.source_url)
-
-        # 策略4: Wikipedia 多语言 URL（只补充 API 没覆盖的语言，不重复主文章）
-        wiki_fallback = await self._build_wikipedia_urls(query, api_domains)
-        for r in wiki_fallback:
-            if r.source_url not in seen_urls:
-                results.append(r)
-                seen_urls.add(r.source_url)
+            wiki_fallback = await self._build_wikipedia_urls(query)
+            for r in wiki_fallback:
+                if r.source_url not in seen_urls:
+                    results.append(r)
+                    seen_urls.add(r.source_url)
 
         # 去重（按 URL）
         seen = set()
@@ -129,23 +184,14 @@ class RetrievalEngine:
         # 按域名质量排序
         unique_results.sort(key=lambda r: self._get_domain_score(r.source_url), reverse=True)
 
-        # 过滤：只保留域名分数 >= 5 的 Wikipedia 结果
+        # 过滤：只保留域名分数 >= 5 的结果
         filtered = [r for r in unique_results if self._get_domain_score(r.source_url) >= 5]
 
-        # 进一步过滤：Wikipedia 结果必须在 snippet/title 中包含人名或其变体
+        # 进一步过滤：结果必须在 snippet/title 中包含人名或其变体
         person_name = query.split()[0] if query.split() else query
-        person_variants = {
-            person_name,
-            person_name.replace("·", ""),
-            person_name.replace(" ", ""),
-            person_name.replace("·", " "),
-            person_name.replace("_", ""),
-        }
         relevant, rejected = [], []
         for r in filtered:
-            title_lower = r.source_title.lower()
-            snippet_lower = r.content_snippet.lower()
-            if any(v.lower() in title_lower or v.lower() in snippet_lower for v in person_variants):
+            if self._is_person_search_hit(r, person_name):
                 relevant.append(r)
             else:
                 rejected.append(r)
@@ -153,48 +199,18 @@ class RetrievalEngine:
         if rejected:
             print(f"  [噪声过滤] 剔除 {len(rejected)} 个无关结果（如 {rejected[0].source_title[:20]}...）")
 
-        print(f"  [URL发现] Wikipedia 轨找到 {len(relevant)} 个相关 URL")
+        source_label = "SearXNG" if searxng_results else "Wikipedia 回退"
+        print(f"  [URL发现] {source_label} 策略找到 {len(relevant)} 个相关 URL")
 
-        # ==================== 第二轨：开放域发现 ====================
-        # 当 Wikipedia 轨无结果时，用 Firecrawl Search 做开放域发现
+        # ==================== 第二轨：开放域兜底 ====================
+        # 当主策略无结果时，用 Firecrawl 做开放域发现
         if not relevant:
-            print(f"  [开放域] Wikipedia 无相关结果，启用 Firecrawl Search...")
+            print(f"  [开放域] 主策略无结果，启用 Firecrawl Search...")
             firecrawl_results = await self._search_with_firecrawl(query, person_name)
-
             if firecrawl_results:
-                # 优先保留 domain >= 3 的结果（高质量来源）
-                open_filtered = [
-                    r for r in firecrawl_results
-                    if self._get_domain_score(r.source_url) >= 3
-                ]
-                print(f"  [开放域] 高质量 {len(open_filtered)}/{len(firecrawl_results)} 个（domain >= 3）")
-
-                # 如果高质量结果 < 2，补充其余结果一起进入内容验证阶段
-                if len(open_filtered) < 2:
-                    extra = [r for r in firecrawl_results if r not in open_filtered]
-                    if extra:
-                        print(f"  [开放域] 补充 {len(extra)} 个结果用于内容验证（domain < 3）")
-                        open_filtered.extend(extra)
-
-                # 开放域宽松人名过滤：标题或描述中含人名任意变体
-                open_relevant = []
-                for r in open_filtered:
-                    title_lower = r.source_title.lower()
-                    snippet_lower = r.content_snippet.lower()
-                    if any(v.lower() in title_lower or v.lower() in snippet_lower for v in person_variants):
-                        open_relevant.append(r)
-
-                if open_relevant:
-                    print(f"  [开放域] 人名过滤后 {len(open_relevant)} 个相关 URL")
-                    relevant = open_relevant
-                else:
-                    # 人名过滤后为空：开放域结果（新闻/公司页/活动页）即使标题不含人名也可能相关
-                    # 至少尝试抓取——内容验证在 fetch_full_content 阶段做
-                    if open_filtered:
-                        print(f"  [开放域] 人名未命中 {len(open_filtered)} 个，尝试抓取验证...")
-                        relevant = open_filtered
+                relevant = firecrawl_results
             else:
-                print(f"  [开放域] Firecrawl Search 无结果")
+                print(f"  [开放域] Firecrawl Search 也无结果")
 
         print(f"  [URL发现] 共 {len(relevant)} 个相关 URL")
         for r in relevant[:5]:
@@ -204,93 +220,67 @@ class RetrievalEngine:
 
     async def _search_wikipedia_api(self, query: str, num_results: int) -> list[SearchResult]:
         """
-        用 Wikipedia Search API 发现真实词条 URL。
-        策略：
-        1. 如果 query 包含多词，只搜索完整 query（不拆分为关键词单独搜索）
-        2. 如果完整 query 无结果或结果少，额外搜索人名单独词（找主条目）
-        关键原则：绝不搜索不带人名的关键词，会找到完全无关的条目
+        用 Wikipedia MediaWiki Search API 做 URL 发现。
+        当本地 SearXNG 不可达时，至少保证能拿到人物主条目。
         """
         results = []
         now = datetime.now().isoformat()
 
-        raw_query = query.strip()
-
-        # 提取人名（query 第一段）和关键词部分（人名之后的内容）
-        parts = raw_query.split(maxsplit=1)
-        person_name = parts[0] if parts else raw_query
-        keyword_part = parts[1].strip() if len(parts) > 1 else ""
-
-        # Wikipedia API 要求 User-Agent
         headers = {
             "User-Agent": "DeepResearch/1.0 (https://github.com/deep-research; contact@example.com)",
             "Accept": "application/json",
         }
+        person_name = query.split()[0] if query.split() else query
+        search_terms = []
+        if query.strip():
+            search_terms.append(query.strip())
+        if person_name and person_name not in search_terms:
+            search_terms.append(person_name)
 
-        # 搜索策略：先搜索完整 query，再在结果不足时补充人名单独搜索
-        primary_terms = []
-        if len(raw_query) <= 40:
-            primary_terms.append(raw_query)  # 完整 query
+        seen_urls = set()
+        for term in search_terms:
+            for lang, api_base, domain, label in [
+                ("zh", "https://zh.wikipedia.org/w/api.php", "zh.wikipedia.org", "维基百科"),
+                ("en", "https://en.wikipedia.org/w/api.php", "en.wikipedia.org", "Wikipedia (EN)"),
+            ]:
+                try:
+                    async with self._build_client(15, headers=headers, target_url=api_base) as client:
+                        resp = await client.get(
+                            api_base,
+                            params={
+                                "action": "query",
+                                "list": "search",
+                                "srsearch": term,
+                                "format": "json",
+                                "srlimit": min(num_results, 5),
+                                "origin": "*",
+                            },
+                        )
+                    if resp.status_code != 200:
+                        continue
 
-        # 如果有关键词部分且与 query 不同，补充搜索人名单独词（找主条目）
-        if keyword_part and person_name != raw_query:
-            primary_terms.append(person_name)
-
-        seen_terms = set()
-
-        for search_term in primary_terms:
-            if not search_term or search_term in seen_terms:
-                continue
-            seen_terms.add(search_term)
-
-            # 英文 Wikipedia Search API
-            try:
-                en_url = (
-                    f"https://en.wikipedia.org/w/api.php"
-                    f"?action=query&list=search&srsearch={quote(search_term)}"
-                    f"&format=json&srlimit={num_results}&origin=*"
-                )
-                resp = await httpx.AsyncClient(timeout=15, headers=headers, trust_env=False).get(en_url)
-                print(f"  [Wikipedia EN API] 状态码: {resp.status_code}, URL: {en_url[:60]}")
-                if resp.status_code == 200:
-                    data = resp.json()
-                    hits = data.get("query", {}).get("search", [])
-                    print(f"  [Wikipedia EN API] 搜索'{search_term}'得到 {len(hits)} 个结果")
-                    for hit in hits[:4]:
-                        title = hit.get("title", "")
-                        snippet = re.sub(r'<[^>]+>', '', hit.get("snippet", ""))[:100]
+                    hits = resp.json().get("query", {}).get("search", []) or []
+                    for hit in hits:
+                        title = hit.get("title", "") or ""
+                        if not title:
+                            continue
+                        url = f"https://{domain}/wiki/{quote(title, safe='')}"
+                        if url in seen_urls:
+                            continue
+                        snippet = re.sub(r"<[^>]+>", "", hit.get("snippet", ""))[:200]
                         results.append(SearchResult(
-                            source_url=f"https://en.wikipedia.org/wiki/{quote(title, safe='')}",
-                            source_title=f"{title} - Wikipedia (EN)",
+                            source_url=url,
+                            source_title=f"{title} - {label}",
                             content_snippet=snippet,
                             retrieved_at=now,
                         ))
-            except Exception as e:
-                print(f"  [Wikipedia EN API] 失败: {type(e).__name__}: {e}")
+                        seen_urls.add(url)
+                except Exception as e:
+                    print(f"  [Wikipedia API] {lang} 搜索失败: {type(e).__name__}: {e}")
+                    continue
 
-            # 中文 Wikipedia Search API
-            try:
-                zh_url = (
-                    f"https://zh.wikipedia.org/w/api.php"
-                    f"?action=query&list=search&srsearch={quote(search_term)}"
-                    f"&format=json&srlimit={num_results}&origin=*"
-                )
-                resp = await httpx.AsyncClient(timeout=15, headers=headers, trust_env=False).get(zh_url)
-                print(f"  [Wikipedia ZH API] 状态码: {resp.status_code}, URL: {zh_url[:60]}")
-                if resp.status_code == 200:
-                    data = resp.json()
-                    hits = data.get("query", {}).get("search", [])
-                    print(f"  [Wikipedia ZH API] 搜索'{search_term}'得到 {len(hits)} 个结果")
-                    for hit in hits[:4]:
-                        title = hit.get("title", "")
-                        snippet = re.sub(r'<[^>]+>', '', hit.get("snippet", ""))[:100]
-                        results.append(SearchResult(
-                            source_url=f"https://zh.wikipedia.org/wiki/{quote(title, safe='')}",
-                            source_title=f"{title} - 维基百科",
-                            content_snippet=snippet,
-                            retrieved_at=now,
-                        ))
-            except Exception as e:
-                print(f"  [Wikipedia ZH API] 失败: {type(e).__name__}: {e}")
+        if results:
+            print(f"  [Wikipedia API] 搜索'{query}'得到 {len(results)} 个结果")
 
         return results
 
@@ -342,7 +332,8 @@ class RetrievalEngine:
                     f"?action=query&list=search&srsearch={quote(term)}"
                     f"&format=json&srlimit=5&origin=*"
                 )
-                resp = await httpx.AsyncClient(timeout=10, headers=headers, trust_env=False).get(url)
+                async with self._build_client(10, headers=headers, target_url=url) as client:
+                    resp = await client.get(url)
                 if resp.status_code != 200:
                     return []
                 data = resp.json()
@@ -378,21 +369,23 @@ class RetrievalEngine:
 
         return results
 
-    async def _search_wikipedia_subtopics(self, query: str, num_results: int) -> list[SearchResult]:
+    async def _search_searxng_subtopics(self, query: str, num_results: int) -> list[SearchResult]:
         """
-        发现与 query 相关的 Wikipedia 子话题页面。
-        完全动态化：对任何人物都适用。
-        策略：提取 query 中的关键词，用"人名+关键词"组合搜索并过滤主文章。
+        用 SearXNG 做子话题扩展搜索。
+        使用主搜索相同的 SearXNG API，但搜索更具体的子话题关键词。
         """
         results = []
         now = datetime.now().isoformat()
 
-        # 提取人名
+        # 提取人名和可能的关键词
         parts = query.split(maxsplit=1)
         person = parts[0] if parts else query
         keyword_part = parts[1].strip() if len(parts) > 1 else ""
 
-        # 从关键词部分提取有意义的词（去掉句子引导词）
+        if not keyword_part:
+            return results
+
+        # 提取有意义的关键词
         stop_prefixes = {"收集", "梳理", "了解", "分析", "研究", "评估", "整理", "深入",
                         "包括", "涵盖", "关于", "针对"}
         topic_words = []
@@ -403,55 +396,52 @@ class RetrievalEngine:
                     w = w[len(prefix):]
             if w and len(w) >= 2:
                 topic_words.append(w)
-        topic_words = topic_words[:4]  # 最多用前4个词
+        topic_words = topic_words[:4]
 
-        # 动态生成搜索词列表：人名 + 每个 topic 词（绝不搜索 topic 单独词）
+        # 生成搜索词：人名 + 每个 topic 词
         search_terms = []
         for word in topic_words:
             term = f"{person} {word}"
             if len(term) <= 40:
                 search_terms.append(term)
 
-        seen_titles = set()
-
-        # Wikipedia API 要求 User-Agent
         headers = {
-            "User-Agent": "DeepResearch/1.0 (https://github.com/deep-research; contact@example.com)",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Accept": "application/json",
         }
 
+        seen_urls = set()
+
         for term in search_terms[:6]:
-            for lang, base_url, domain in [
-                ("EN", "https://en.wikipedia.org/w/api.php", "en.wikipedia.org"),
-                ("ZH", "https://zh.wikipedia.org/w/api.php", "zh.wikipedia.org"),
-            ]:
-                try:
-                    url = (
-                        f"{base_url}?action=query&list=search&srsearch={quote(term)}"
-                        f"&format=json&srlimit=3&origin=*"
+            try:
+                async with self._build_client(
+                    15, headers=headers, target_url=f"{self.searxng_base_url}/search"
+                ) as client:
+                    resp = await client.get(
+                        f"{self.searxng_base_url}/search",
+                        params={"q": term, "format": "json", "num": 5},
                     )
-                    resp = await httpx.AsyncClient(timeout=10, headers=headers, trust_env=False).get(url)
-                    if resp.status_code != 200:
-                        continue
-                    data = resp.json()
-                    hits = data.get("query", {}).get("search", [])
-                    for hit in hits[:2]:
-                        title = hit.get("title", "")
-                        # 跳过主文章：标题以人名开头
-                        if title.startswith(person) or title == person:
+                if resp.status_code != 200:
+                    continue
+                data = resp.json()
+                items = data.get("results", []) or []
+                for item in items[:3]:
+                    url = item.get("url", "")
+                    title = item.get("title", "")
+                    content = item.get("content", "") or ""
+                    if url and title and url not in seen_urls:
+                        # 跳过主文章
+                        if title.startswith(person) or person in title:
                             continue
-                        if title in seen_titles:
-                            continue
-                        seen_titles.add(title)
-                        snippet = re.sub(r'<[^>]+>', '', hit.get("snippet", ""))[:80]
+                        seen_urls.add(url)
                         results.append(SearchResult(
-                            source_url=f"https://{domain}/wiki/{quote(title, safe='')}",
-                            source_title=f"{title} - Wikipedia ({lang})",
-                            content_snippet=f"相关子话题: {snippet}",
+                            source_url=url,
+                            source_title=title,
+                            content_snippet=content[:200] if content else "",
                             retrieved_at=now,
                         ))
-                except Exception:
-                    continue
+            except Exception:
+                continue
 
         return results
 
@@ -484,14 +474,15 @@ class RetrievalEngine:
                     f"{base_url}?action=query&list=search&srsearch={quote(raw_person)}"
                     f"&format=json&srlimit=3&origin=*"
                 )
-                resp = await httpx.AsyncClient(
-                    timeout=10,
+                async with self._build_client(
+                    10,
                     headers={
                         "User-Agent": "DeepResearch/1.0 (https://github.com/deep-research; contact@example.com)",
                         "Accept": "application/json",
                     },
-                    trust_env=False,
-                ).get(url)
+                    target_url=url,
+                ) as client:
+                    resp = await client.get(url)
                 if resp.status_code == 200:
                     data = resp.json()
                     hits = data.get("query", {}).get("search", [])
@@ -549,13 +540,26 @@ class RetrievalEngine:
 
         # Wikipedia：优先用 REST API（直接返回干净 prose）
         if "wikipedia.org" in search_result.source_url:
+            title_name = self._extract_name_from_url(search_result.source_url)
+            if person_name and title_name and not self._is_same_person(person_name, title_name):
+                print(f"    ↳ 内容验证失败：页面人物 '{title_name}' 与目标 '{person_name}' 不一致")
+                search_result.content_full = ""
+                search_result.word_count = 0
+                search_result.is_verified = False
+                return search_result
+
             success, content = await self._fetch_wikipedia_rest_api(search_result.source_url)
             if success and content:
                 # 内容验证：检查 Wikipedia title 对应的人名是否出现在正文中
                 # 如果连 title 的人都对不上，说明是无关页面
-                title_name = self._extract_name_from_url(search_result.source_url)
                 if title_name and not self._content_contains_name(content, title_name):
                     print(f"    ↳ 内容验证失败：'{title_name}' 未出现在正文中（可能是错误页面）")
+                    search_result.content_full = ""
+                    search_result.word_count = 0
+                    search_result.is_verified = False
+                    return search_result
+                if person_name and not self._matches_target_person(content, person_name):
+                    print(f"    ↳ 内容验证失败：正文未体现目标人物 '{person_name}'")
                     search_result.content_full = ""
                     search_result.word_count = 0
                     search_result.is_verified = False
@@ -569,6 +573,12 @@ class RetrievalEngine:
             print(f"    ↳ Wikipedia API 失败，尝试 Firecrawl...")
             success2, content2 = await self._fetch_with_firecrawl(search_result.source_url)
             if success2 and content2:
+                if person_name and not self._matches_target_person(content2, person_name):
+                    print(f"    ↳ 内容验证失败：Wikipedia fallback 未匹配目标人物 '{person_name}'")
+                    search_result.content_full = ""
+                    search_result.word_count = 0
+                    search_result.is_verified = False
+                    return search_result
                 search_result.content_full = content2[:10000]
                 search_result.word_count = len(content2)
                 search_result.is_verified = True
@@ -579,23 +589,13 @@ class RetrievalEngine:
             success, content = await self._fetch_with_firecrawl(search_result.source_url)
             if success and content:
                 # 内容验证：开放域来源即使标题/描述含人名，正文也可能不相关
-                # 只要传入了人名，就检查正文前1000字是否含人名或其变体
-                if person_name:
-                    person_variants = {
-                        person_name,
-                        person_name.replace("·", ""),
-                        person_name.replace(" ", ""),
-                    }
-                    name_found = any(
-                        v in content[:1000]
-                        for v in person_variants
-                    )
-                    if not name_found:
-                        print(f"    ↳ 内容验证失败：'{person_name}' 未出现在正文中")
-                        search_result.content_full = ""
-                        search_result.word_count = 0
-                        search_result.is_verified = False
-                        return search_result
+                # 不同站点的导语、转载头、栏目导航长度差异较大，综合标题/摘要/正文判断相关性
+                if person_name and not self._is_relevant_person_page(search_result, content, person_name):
+                    print(f"    ↳ 内容验证失败：'{person_name}' 未出现在有效内容中")
+                    search_result.content_full = ""
+                    search_result.word_count = 0
+                    search_result.is_verified = False
+                    return search_result
                 search_result.content_full = content[:10000]
                 search_result.word_count = len(content)
                 search_result.is_verified = True
@@ -633,13 +633,14 @@ class RetrievalEngine:
                     f"&format=json&disableeditsection=true&disabletoc=true"
                     f"&origin=*"
                 )
-                resp = await httpx.AsyncClient(timeout=30, trust_env=False).get(
-                    api_url,
-                    headers={
-                        "User-Agent": "DeepResearch/1.0 (contact@example.com)",
-                        "Accept": "application/json",
-                    }
-                )
+                async with self._build_client(30, target_url=api_url) as client:
+                    resp = await client.get(
+                        api_url,
+                        headers={
+                            "User-Agent": "DeepResearch/1.0 (contact@example.com)",
+                            "Accept": "application/json",
+                        }
+                    )
                 if resp.status_code == 200:
                     data = resp.json()
                     html = data.get("parse", {}).get("text", {}).get("*", "")
@@ -689,6 +690,67 @@ class RetrievalEngine:
         text = re.sub(r'\n\s*\n', '\n\n', text)
         return text.strip()
 
+    async def _search_with_searxng(self, query: str, person_name: str) -> list[SearchResult]:
+        """
+        用 SearXNG 做开放域网页搜索。
+        返回格式：results[{title, url, content}]
+        """
+        if not self.searxng_base_url:
+            return []
+
+        now = datetime.now().isoformat()
+
+        try:
+            # 添加必要的 headers 绕过 bot detection
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Accept": "application/json",
+                "Accept-Language": "en-US,en;q=0.9",
+            }
+            async with self._build_client(
+                30, headers=headers, target_url=f"{self.searxng_base_url}/search"
+            ) as client:
+                resp = await client.get(
+                    f"{self.searxng_base_url}/search",
+                    params={
+                        "q": query,
+                        "format": "json",
+                        "num": 10
+                    },
+                )
+
+            if resp.status_code == 200:
+                data = resp.json()
+                items = data.get("results", []) or []
+                print(f"  [SearXNG Search] 获得 {len(items)} 个结果")
+
+                results = []
+                for item in items[:10]:
+                    title = item.get("title", "") or ""
+                    url = item.get("url", "") or ""
+                    content = item.get("content", "") or ""
+
+                    if not url or not title:
+                        continue
+
+                    results.append(SearchResult(
+                        source_url=url,
+                        source_title=title,
+                        content_snippet=content[:500] if content else "",
+                        retrieved_at=now,
+                    ))
+
+                return results
+            else:
+                print(f"  [SearXNG Search] HTTP {resp.status_code}: {resp.text[:200]}")
+
+        except httpx.ReadTimeout:
+            print(f"  [SearXNG Search] 超时")
+        except Exception as e:
+            print(f"  [SearXNG Search] 异常: {type(e).__name__}: {e}")
+
+        return []
+
     async def _search_with_firecrawl(self, query: str, person_name: str) -> list[SearchResult]:
         """
         用 Firecrawl Search API 做开放域网页搜索（Wikipedia 失败时的兜底）。
@@ -709,15 +771,17 @@ class RetrievalEngine:
                 "query": query,
                 "pageOptions": {"onlyMainContent": False},
             }
-            resp = httpx.AsyncClient(timeout=30).post(
-                "https://api.firecrawl.dev/v0/search",
-                headers={
-                    "Authorization": f"Bearer {self.firecrawl_key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-            )
-            resp = await resp
+            async with self._build_client(
+                30, target_url=f"{self.firecrawl_base_url}/v0/search"
+            ) as client:
+                resp = await client.post(
+                    f"{self.firecrawl_base_url}/v0/search",
+                    headers={
+                        "Authorization": f"Bearer {self.firecrawl_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
 
             if resp.status_code == 200:
                 data = resp.json()
@@ -726,11 +790,30 @@ class RetrievalEngine:
 
                 results = []
                 for item in items[:10]:  # 最多取10个
-                    title = item.get("title", "") or ""
-                    url = item.get("url", "") or ""
-                    description = item.get("description", "") or ""
+                    if not isinstance(item, dict):
+                        continue
 
-                    if not url or not title:
+                    url = (
+                        item.get("url")
+                        or item.get("link")
+                        or item.get("sourceURL")
+                        or ""
+                    )
+                    title = (
+                        item.get("title")
+                        or item.get("name")
+                        or item.get("metadata", {}).get("title", "")
+                        or (self._get_domain_name(url) if url else "")
+                    )
+                    description = (
+                        item.get("description")
+                        or item.get("snippet")
+                        or item.get("content")
+                        or item.get("markdown")
+                        or ""
+                    )
+
+                    if not url:
                         continue
 
                     results.append(SearchResult(
@@ -739,6 +822,9 @@ class RetrievalEngine:
                         content_snippet=description[:500],
                         retrieved_at=now,
                     ))
+
+                if items and not results:
+                    print("  [Firecrawl Search] 返回了数据，但未解析出有效 url")
 
                 return results
             elif resp.status_code == 402:
@@ -771,39 +857,53 @@ class RetrievalEngine:
 
         payload = {"url": url, "formats": ["markdown"], **page_options}
 
-        try:
-            resp = await httpx.AsyncClient(timeout=60, trust_env=False).post(
-                "https://api.firecrawl.dev/v0/scrape",
-                headers={
-                    "Authorization": f"Bearer {self.firecrawl_key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-            )
+        for attempt in range(1, 3):
+            try:
+                async with self._build_client(
+                    60, target_url=f"{self.firecrawl_base_url}/v0/scrape"
+                ) as client:
+                    resp = await client.post(
+                        f"{self.firecrawl_base_url}/v0/scrape",
+                        headers={
+                            "Authorization": f"Bearer {self.firecrawl_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json=payload,
+                    )
 
-            if resp.status_code == 200:
-                data = resp.json()
-                if data.get("success"):
-                    content = data.get("data", {}).get("markdown", "")
-                    # 检查是否真的拿到了内容（百度会返回假内容）
-                    if content and len(content) > 200 and "百度" not in content[:200]:
-                        # Firecrawl 作为 fallback，主要用于非 Wikipedia 站点的正文抓取
-                        # Wikipedia 正文已由 REST API 提供，这里只做简单截断
-                        return True, content
-                    # 检查是否是百度搜索页（百度会把 Firecrawl 重定向）
-                    if "baidu.com" in url and ("网页" in content[:500] or "百度" in content[:200]):
-                        print(f"    ↳ Firecrawl 返回百度假页面，重试...")
-                        return False, ""
-            elif resp.status_code == 402:
-                print(f"    ↳ Firecrawl 额度不足")
-            elif resp.status_code == 429:
-                print(f"    ↳ Firecrawl 限流，稍后重试")
-                await asyncio.sleep(2)
-            else:
-                print(f"    ↳ Firecrawl {resp.status_code}: {resp.text[:100]}")
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if data.get("success"):
+                        content = data.get("data", {}).get("markdown", "")
+                        # 检查是否真的拿到了内容（百度会返回假内容）
+                        if content and len(content) > 200 and "百度" not in content[:200]:
+                            return True, content
+                        # 检查是否是百度搜索页（百度会把 Firecrawl 重定向）
+                        if "baidu.com" in url and ("网页" in content[:500] or "百度" in content[:200]):
+                            print(f"    ↳ Firecrawl 返回百度假页面，重试...")
+                            return False, ""
 
-        except Exception as e:
-            print(f"    ↳ Firecrawl 异常: {e}")
+                elif resp.status_code == 402:
+                    print(f"    ↳ Firecrawl 额度不足")
+                    break
+                elif resp.status_code == 429:
+                    print(f"    ↳ Firecrawl 限流，稍后重试")
+                    await asyncio.sleep(2)
+                else:
+                    error_text = resp.text[:200]
+                    print(f"    ↳ Firecrawl {resp.status_code}: {error_text}")
+                    # Firecrawl 偶发 document_antibot，短暂等待后重试一次
+                    if "document_antibot" in error_text and attempt < 2:
+                        await asyncio.sleep(2)
+                        continue
+                    break
+
+            except Exception as e:
+                print(f"    ↳ Firecrawl 异常: {e}")
+                if attempt < 2:
+                    await asyncio.sleep(2)
+                    continue
+                break
 
         return False, ""
 
@@ -869,3 +969,76 @@ class RetrievalEngine:
                 return True
         return False
 
+    def _build_name_variants(self, name: str) -> set[str]:
+        if not name:
+            return set()
+        variants = {
+            name,
+            name.replace("·", ""),
+            name.replace("·", " "),
+            name.replace(" ", ""),
+            name.replace("_", " "),
+            name.replace("_", ""),
+        }
+        return {v.strip().lower() for v in variants if v and v.strip()}
+
+    def _normalize_text(self, text: str) -> str:
+        return (text or "").replace("_", " ").replace("\n", " ").strip().lower()
+
+    def _matches_target_person(self, text: str, person_name: str) -> bool:
+        normalized = self._normalize_text(text)
+        compact = normalized.replace(" ", "")
+        for variant in self._build_name_variants(person_name):
+            if variant in normalized:
+                return True
+            compact_variant = variant.replace(" ", "")
+            if compact_variant and compact_variant in compact:
+                return True
+        return False
+
+    def _is_same_person(self, expected: str, actual: str) -> bool:
+        expected_variants = self._build_name_variants(expected)
+        actual_variants = self._build_name_variants(actual)
+        return bool(expected_variants & actual_variants)
+
+    def _is_encyclopedia_result(self, result: SearchResult) -> bool:
+        domain = self._get_domain_name(result.source_url)
+        return any(
+            key in domain for key in ("wikipedia.org", "baike.baidu.com", "wiki.y.qq.com")
+        )
+
+    def _is_person_search_hit(self, result: SearchResult, person_name: str) -> bool:
+        """
+        搜索阶段的人物相关性判定。
+        百科类结果要求标题或 URL 直接命中目标人物，避免 snippet 带出错人页面。
+        """
+        title = result.source_title or ""
+        snippet = result.content_snippet or ""
+        url = result.source_url or ""
+
+        if self._is_encyclopedia_result(result):
+            title_name = self._extract_name_from_url(url) if "wikipedia.org" in url else title
+            return self._matches_target_person(title_name, person_name) or self._matches_target_person(title, person_name)
+
+        return (
+            self._matches_target_person(title, person_name)
+            or self._matches_target_person(snippet, person_name)
+            or self._matches_target_person(url, person_name)
+        )
+
+    def _is_relevant_person_page(
+        self, search_result: SearchResult, content: str, person_name: str
+    ) -> bool:
+        """综合标题、摘要和正文片段判断页面是否与目标人物相关。"""
+        haystacks = [
+            search_result.source_title or "",
+            search_result.content_snippet or "",
+            content[:2500],
+        ]
+
+        normalized_haystacks = [
+            text.replace("_", " ").replace("\n", " ")
+            for text in haystacks
+            if text
+        ]
+        return any(self._matches_target_person(text, person_name) for text in normalized_haystacks)

@@ -40,8 +40,9 @@ class LongContextSynthesizer:
         self, report: ResearchReport, enable_debate: bool = True
     ) -> str:
         """将所有子任务的研究结果整合为完整的报告"""
+        self._prune_mismatched_results(report)
         all_results = [r for task in report.sub_tasks for r in task.search_results]
-        valid_results = [r for r in all_results if r.word_count > 200]
+        valid_results = [r for r in all_results if r.word_count > 200 and r.is_verified]
         total_words = sum(r.word_count for r in valid_results)
 
         print(f"[合成质量检查] 有效页面: {len(valid_results)}, 总字数: {total_words}")
@@ -91,28 +92,25 @@ class LongContextSynthesizer:
                 self._finalize_report(report.topic, outline, sections, report.sub_tasks),
                 timeout=180
             )
+            if not final_report or not final_report.strip():
+                raise ValueError("最终整合返回空字符串")
             elapsed = time.time() - start
             print(f"[整合] 完成，耗时 {elapsed:.1f}s，字数 {len(final_report)}")
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, ValueError):
             elapsed = time.time() - start
-            print(f"[整合] 超时 {elapsed:.1f}s，尝试降级重试...")
+            print(f"[整合] 主整合失败或超时 {elapsed:.1f}s，尝试降级重试...")
             # 超时降级：用摘要 + 大纲直接生成简略报告，不过度依赖章节正文
             try:
                 final_report = await asyncio.wait_for(
                     self._finalize_report_fallback(report.topic, outline, report.sub_tasks),
                     timeout=120
                 )
+                if not final_report or not final_report.strip():
+                    raise ValueError("降级整合返回空字符串")
                 print(f"[整合] 降级重试成功，字数 {len(final_report)}")
             except Exception:
-                print(f"[整合] 降级重试也失败，跳过整合阶段")
-                final_report = (
-                    f"本次研究因时间限制未能生成完整报告。\n\n"
-                    f"研究主题：{report.topic}\n\n"
-                    f"摘要信息：\n" + "\n\n".join(
-                        f"- {t.description}：{t.summary or '无摘要'}"
-                        for t in report.sub_tasks if t.summary
-                    )
-                )
+                print(f"[整合] 降级重试也失败，使用规则化保底报告")
+                final_report = self._build_plain_report(report.topic, report.sub_tasks)
         print("[合成] 最终报告生成完成")
 
         if enable_debate:
@@ -128,6 +126,28 @@ class LongContextSynthesizer:
 
         return final_report
 
+    def _prune_mismatched_results(self, report: ResearchReport):
+        """在合成前移除与目标人物明显不一致的素材。"""
+        person_name = report.query.strip()
+        variants = self._build_name_variants(person_name)
+
+        for task in report.sub_tasks:
+            kept = []
+            removed = 0
+            for result in task.search_results:
+                haystacks = [
+                    result.source_title or "",
+                    result.content_snippet or "",
+                    (result.content_full or "")[:2500],
+                ]
+                if any(self._matches_target_person(text, variants) for text in haystacks):
+                    kept.append(result)
+                else:
+                    removed += 1
+            if removed:
+                print(f"[合成净化] 子任务 {task.id} 移除 {removed} 条错人素材")
+            task.search_results = kept
+
     async def _generate_empty_report(self, topic: str) -> str:
         """素材为0时，生成简短说明而非调用大模型"""
         return f"""# {topic} 研究说明
@@ -142,8 +162,32 @@ class LongContextSynthesizer:
 建议后续可以通过以下方式获取更完整的信息：
 - 检查网络连接后重新运行
 - 使用稳定的VPN线路
-- 直接访问百度百科、维基百科等权威来源
+        - 直接访问百度百科、维基百科等权威来源
 """
+
+    def _build_name_variants(self, name: str) -> set[str]:
+        if not name:
+            return set()
+        variants = {
+            name,
+            name.replace("·", ""),
+            name.replace("·", " "),
+            name.replace(" ", ""),
+            name.replace("_", " "),
+            name.replace("_", ""),
+        }
+        return {v.strip().lower() for v in variants if v and v.strip()}
+
+    def _matches_target_person(self, text: str, variants: set[str]) -> bool:
+        normalized = (text or "").replace("_", " ").replace("\n", " ").lower()
+        compact = normalized.replace(" ", "")
+        for variant in variants:
+            if variant in normalized:
+                return True
+            compact_variant = variant.replace(" ", "")
+            if compact_variant and compact_variant in compact:
+                return True
+        return False
 
     async def _generate_summaries(self, sub_tasks: list[SubTask], topic: str) -> list[str]:
         """为每个子任务生成摘要"""
@@ -522,6 +566,41 @@ class LongContextSynthesizer:
             max_tokens=4096,
         )
         return final
+
+    def _build_plain_report(self, topic: str, sub_tasks: list[SubTask]) -> str:
+        """当 LLM 合成失败时，基于已有摘要与来源构造非空报告。"""
+        lines = [f"# {topic} 研究报告", "", "## 研究概览"]
+
+        available = 0
+        for task in sub_tasks:
+            if task.summary:
+                available += 1
+                lines.extend([
+                    "",
+                    f"## {task.description}",
+                    task.summary,
+                ])
+
+        if available == 0:
+            lines.extend([
+                "",
+                "现有素材不足，暂时无法生成可靠的研究结论。",
+            ])
+
+        sources = []
+        for task in sub_tasks:
+            for r in task.search_results:
+                if r.source_url and r.word_count > 100:
+                    item = (r.source_title, r.source_url)
+                    if item not in sources:
+                        sources.append(item)
+
+        if sources:
+            lines.extend(["", "## 参考来源"])
+            for i, (title, url) in enumerate(sources, 1):
+                lines.append(f"{i}. {title} - {url}")
+
+        return "\n".join(lines)
 
     async def _multi_agent_debate(
         self, topic: str, report: str, sub_tasks: list[SubTask]

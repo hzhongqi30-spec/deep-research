@@ -16,6 +16,44 @@ class MiniMaxLLM:
             "Content-Type": "application/json",
         }
 
+    def _ensure_configured(self):
+        if not self.api_key or self.api_key == "minimax-your-key-here":
+            raise ValueError(
+                "MINIMAX_API_KEY 未配置，请在环境变量或 .env 中设置真实的 MiniMax API Key"
+            )
+
+    def _extract_text(self, data: dict) -> str:
+        """从不同响应结构中提取文本，失败时抛出可诊断异常。"""
+        choices = data.get("choices")
+        if isinstance(choices, list) and choices:
+            first_choice = choices[0]
+            if not isinstance(first_choice, dict):
+                raise ValueError(f"LLM 返回的 choices[0] 类型异常: {type(first_choice)}")
+
+            message = first_choice.get("message")
+            if isinstance(message, dict):
+                content = (
+                    message.get("content")
+                    or message.get("reasoning_content")
+                    or ""
+                )
+                if content:
+                    return str(content)
+
+            text = first_choice.get("text")
+            if text:
+                return str(text)
+
+        for key in ("reply", "output_text", "text", "content"):
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+
+        raise ValueError(
+            f"LLM 返回中未找到可用文本，keys={list(data.keys())[:10]}, "
+            f"choices_type={type(choices).__name__}"
+        )
+
     async def generate(
         self,
         prompt: str,
@@ -43,6 +81,8 @@ class MiniMaxLLM:
             "max_tokens": max_tokens,
         }
 
+        self._ensure_configured()
+
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.post(
                 f"{self.base_url}/text/chatcompletion_v2",
@@ -51,25 +91,9 @@ class MiniMaxLLM:
             )
             response.raise_for_status()
             data = response.json()
-
-            # 防御式解析：处理 choices 为空/None/结构异常
-            choices = data.get("choices")
-            if not choices or not isinstance(choices, list) or len(choices) == 0:
-                print(f"  [LLM警告] choices 异常: {choices}，返回空字符串")
-                return ""
-
-            first_choice = choices[0]
-            if not isinstance(first_choice, dict):
-                print(f"  [LLM警告] choices[0] 类型异常: {type(first_choice)}，返回空字符串")
-                return ""
-
-            message = first_choice.get("message")
-            if not isinstance(message, dict):
-                print(f"  [LLM警告] message 字段异常: {message}，返回空字符串")
-                return ""
-
-            # MiniMax M2.7 会把内容放在 reasoning_content 字段（推理模式）
-            content = message.get("content", "") or message.get("reasoning_content", "")
+            content = self._extract_text(data).strip()
+            if not content:
+                raise ValueError("LLM 返回文本为空")
             return content
 
     async def generate_streaming(
@@ -92,6 +116,8 @@ class MiniMaxLLM:
             "max_tokens": max_tokens,
             "stream": True,
         }
+
+        self._ensure_configured()
 
         async with httpx.AsyncClient(timeout=120.0) as client:
             async with client.stream(

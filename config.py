@@ -4,12 +4,20 @@ from typing import Optional
 
 class Settings(BaseSettings):
     # MiniMax API Configuration
-    MINIMAX_API_KEY: str = "sk-cp-qBpBRH7HeJhK88MYJdnscj3-1f0af4Gh-kiZTwf5KgqE_4X3dJRBkWOq_1zRXsp7pqAMtY6-w8kjIT10aHkdyp4PFOM9gfPW1Yu9dNUombsIMLSZUrXZo30"
+    MINIMAX_API_KEY: str = "minimax-your-key-here"
     MINIMAX_BASE_URL: str = "https://api.minimax.chat/v1"
     MINIMAX_MODEL: str = "MiniMax-M2.7"
 
     # Firecrawl API Configuration
-    FIRECRAWL_API_KEY: str = "fc-5db899fcb53741d8b52196a00a49f538"
+    FIRECRAWL_API_KEY: str = "fc-your-key-here"
+    FIRECRAWL_BASE_URL: str = "http://localhost:3002"  # 本地部署地址
+
+    # SearXNG Configuration
+    SEARXNG_BASE_URL: str = "http://localhost:8080"  # 本地部署地址
+
+    # Global Proxy for external sites only (Wikipedia, etc.).
+    # Local services like Firecrawl / SearXNG should bypass this proxy.
+    GLOBAL_PROXY: Optional[str] = None
 
     # Search Configuration
     MAX_SEARCH_PER_SUBTASK: int = 5  # 广度搜索次数
