@@ -1,4 +1,5 @@
 import asyncio
+from urllib.parse import urlparse, urlunparse
 from llm import llm
 from config import settings
 from models import SubTask, ResearchReport, SearchResult
@@ -40,10 +41,12 @@ class LongContextSynthesizer:
         self, report: ResearchReport, enable_debate: bool = True
     ) -> str:
         """将所有子任务的研究结果整合为完整的报告"""
+        self._dedupe_results(report)
         self._prune_mismatched_results(report)
-        all_results = [r for task in report.sub_tasks for r in task.search_results]
-        valid_results = [r for r in all_results if r.word_count > 200 and r.is_verified]
+        report.fact_cards = self._collect_current_fact_cards(report)
+        valid_results = self._collect_unique_results(report, min_words=200)
         total_words = sum(r.word_count for r in valid_results)
+        unique_sources = {self._normalize_url(r.source_url) for r in valid_results if r.source_url}
 
         print(f"[合成质量检查] 有效页面: {len(valid_results)}, 总字数: {total_words}")
 
@@ -55,6 +58,15 @@ class LongContextSynthesizer:
             print("[严重警告] 素材严重不足，生成的报告将基于模型内部知识，可能存在事实错误！")
         elif total_words < 1000:
             print("[警告] 素材较少，报告内容可能不完整")
+
+        if len(unique_sources) <= 1:
+            print("[合成警告] 当前有效素材主要来自单一来源，报告将强调资料有限")
+        if report.fact_cards:
+            print("[合成] 切换到字段驱动报告")
+            return self._build_field_driven_report(report)
+        if len(unique_sources) <= 1 or len(valid_results) <= 2:
+            print("[合成] 切换到有限资料版报告")
+            return self._build_limited_report(report)
 
         print("[合成] 开始生成摘要...")
         subtask_summaries = await self._generate_summaries(report.sub_tasks, report.topic)
@@ -126,10 +138,77 @@ class LongContextSynthesizer:
 
         return final_report
 
+    def _normalize_url(self, url: str) -> str:
+        try:
+            parsed = urlparse(url)
+            return urlunparse((parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), "", "", ""))
+        except Exception:
+            return url
+
+    def _result_signature(self, result: SearchResult) -> str:
+        normalized_url = self._normalize_url(result.source_url)
+        title = (result.source_title or "").strip().lower()
+        return normalized_url or title
+
+    def _collect_unique_results(
+        self, report: ResearchReport, min_words: int = 100
+    ) -> list[SearchResult]:
+        unique_results = []
+        seen = set()
+        for task in report.sub_tasks:
+            for result in task.search_results:
+                if result.word_count < min_words or not result.is_verified:
+                    continue
+                signature = self._result_signature(result)
+                if signature in seen:
+                    continue
+                seen.add(signature)
+                unique_results.append(result)
+        return unique_results
+
+    def _collect_current_fact_cards(self, report: ResearchReport) -> list:
+        facts = []
+        seen = set()
+        for task in report.sub_tasks:
+            task.extracted_facts = []
+            for result in task.search_results:
+                for fact in getattr(result, "extracted_facts", []):
+                    signature = self._fact_signature(fact)
+                    if signature in seen:
+                        continue
+                    seen.add(signature)
+                    facts.append(fact)
+                    task.extracted_facts.append(fact)
+        return facts
+
+    def _fact_signature(self, fact) -> tuple[str, str]:
+        return (
+            (getattr(fact, "field", "") or "").strip(),
+            (getattr(fact, "value", "") or "").strip(),
+        )
+
+    def _dedupe_results(self, report: ResearchReport):
+        """按规范化 URL 和标题去重，避免单一来源被重复累计。"""
+        for task in report.sub_tasks:
+            seen = set()
+            deduped = []
+            removed = 0
+            for result in task.search_results:
+                sig = self._result_signature(result)
+                if sig in seen:
+                    removed += 1
+                    continue
+                seen.add(sig)
+                deduped.append(result)
+            if removed:
+                print(f"[合成去重] 子任务 {task.id} 去除 {removed} 条重复来源")
+            task.search_results = deduped
+
     def _prune_mismatched_results(self, report: ResearchReport):
         """在合成前移除与目标人物明显不一致的素材。"""
-        person_name = report.query.strip()
+        person_name = (report.target_name or report.query).strip()
         variants = self._build_name_variants(person_name)
+        context_terms = report.context_terms or []
 
         for task in report.sub_tasks:
             kept = []
@@ -140,13 +219,31 @@ class LongContextSynthesizer:
                     result.content_snippet or "",
                     (result.content_full or "")[:2500],
                 ]
-                if any(self._matches_target_person(text, variants) for text in haystacks):
+                person_match = any(self._matches_target_person(text, variants) for text in haystacks)
+                context_match = self._matches_context_terms(haystacks, context_terms)
+                if person_match and (not context_terms or context_match):
                     kept.append(result)
                 else:
                     removed += 1
             if removed:
                 print(f"[合成净化] 子任务 {task.id} 移除 {removed} 条错人素材")
             task.search_results = kept
+
+    def _matches_context_terms(self, haystacks: list[str], context_terms: list[str]) -> bool:
+        if not context_terms:
+            return True
+        normalized_text = " ".join(haystacks).replace("\n", " ").lower()
+        compact_text = normalized_text.replace(" ", "")
+        for term in context_terms:
+            normalized_term = (term or "").strip().lower()
+            if not normalized_term:
+                continue
+            if normalized_term in normalized_text:
+                return True
+            compact_term = normalized_term.replace(" ", "")
+            if compact_term and compact_term in compact_text:
+                return True
+        return False
 
     async def _generate_empty_report(self, topic: str) -> str:
         """素材为0时，生成简短说明而非调用大模型"""
@@ -155,14 +252,15 @@ class LongContextSynthesizer:
 本次研究未能获取到任何有效的网络素材，搜索结果为空或所有目标页面均无法正常访问。
 
 可能原因：
-1. 网络连接问题或VPN不稳定
-2. 搜索引擎（ Bing）对该查询返回了异常结果
-3. 目标网站（百度百科、维基百科等）暂时无法访问
+1. 检索词未能命中目标人物的高价值来源
+2. 搜索结果多为无关页面或错人页面，已被系统过滤
+3. 目标站点抓取失败，或正文质量不足以通过校验
+4. 当前公开可获取资料本身较少，难以支撑人物画像
 
 建议后续可以通过以下方式获取更完整的信息：
-- 检查网络连接后重新运行
-- 使用稳定的VPN线路
-        - 直接访问百度百科、维基百科等权威来源
+- 直接搜索机构官网、师资页、专家页、PDF、公示等高价值来源
+- 在查询中加入机构、单位、院系、医院等上下文限定词
+- 如已知人物所在单位，可优先使用定向站点检索
 """
 
     def _build_name_variants(self, name: str) -> set[str]:
@@ -229,6 +327,12 @@ class LongContextSynthesizer:
             sorted_sub = sorted(sub_results, key=relevance, reverse=True)
 
             print(f"  [摘要] 子任务 {task.id}: {task.description[:30]}...")
+            if task.extracted_facts:
+                summary = self._build_task_fact_summary(task)
+                print(f"  [摘要] ✓ 基于结构化事实生成")
+                summaries.append(summary)
+                task.summary = summary
+                continue
             content_parts = []
 
             # 主条目内容优先（最多 2000 字）
@@ -268,7 +372,16 @@ class LongContextSynthesizer:
 
             # 检查摘要是否含人名，无人名说明素材本身不相关
             person_found = any(pv in summary.lower() for pv in person_variants)
-            if person_found:
+            institution_found = any(
+                fact.field == "所属机构" and fact.value and fact.value in summary
+                for fact in task.extracted_facts
+            )
+            duty_found = any(
+                fact.field == "职务" and fact.value and fact.value in summary
+                for fact in task.extracted_facts
+            )
+            fact_found = bool(task.extracted_facts)
+            if person_found or institution_found or duty_found or fact_found:
                 print(f"  [摘要] ✓ 摘要含人名")
             else:
                 print(f"  [摘要] ⚠ 人名未出现在摘要中，素材可能不相关，标记为低质量")
@@ -459,17 +572,18 @@ class LongContextSynthesizer:
             [f"## 章节 {i+1}\n{s}" for i, s in enumerate(sections)]
         )
 
-        sources = []
-        for task in sub_tasks:
-            for r in task.search_results:
-                if r.source_url and r.source_url not in sources and r.word_count > 200:
-                    sources.append((r.source_title, r.source_url, r.word_count))
+        sources = self._collect_unique_sources(sub_tasks, min_words=200)
 
         ref_list = []
         for i, (title, url, words) in enumerate(sources, 1):
             ref_list.append(f"[{i}] {title} - {url} ({words}字)")
 
         references_text = "\n".join(ref_list) if ref_list else "（无有效来源）"
+        source_quality_note = (
+            "当前可用素材主要来自单一来源，请明确说明资料有限，不要将推断包装为确定事实。"
+            if len(sources) <= 1 else
+            "请优先综合多来源共识，避免过度依赖单一来源。"
+        )
 
         # 限制各章节正文长度（适度宽松，保留更多素材）
         MAX_SECTIONS = 15000
@@ -499,6 +613,7 @@ class LongContextSynthesizer:
 - 只能引用上述列出的真实来源中的信息，不要编造引用来源
 - 在报告末尾的"参考来源"章节中，如实列出上述来源
 - 如果某个章节的素材不足（少于2个有效来源），明确注明"资料有限"
+- {source_quality_note}
 """
 
         print(f"[最终] 调用LLM，prompt={len(prompt)}字，max_tokens=8192")
@@ -530,15 +645,16 @@ class LongContextSynthesizer:
         )
 
         # 构建参考来源（从有效 search_results）
-        sources = []
-        for task in sub_tasks:
-            for r in task.search_results:
-                if r.source_url and r.source_url not in [s[1] for s in sources] and r.word_count > 100:
-                    sources.append((r.source_title, r.source_url, r.word_count))
+        sources = self._collect_unique_sources(sub_tasks, min_words=100)
         ref_list = []
         for i, (title, url, words) in enumerate(sources, 1):
             ref_list.append(f"[{i}] {title} - {url} ({words}字)")
         references_text = "\n".join(ref_list) if ref_list else "（无有效来源）"
+        source_quality_note = (
+            "当前可用素材主要来自单一来源，请明确说明资料有限，不要把缺失信息补写成事实。"
+            if len(sources) <= 1 else
+            "请优先基于多来源共识进行整合。"
+        )
 
         # 只用大纲 + 摘要，不过度依赖章节正文
         prompt = f"""## 研究主题
@@ -556,7 +672,8 @@ class LongContextSynthesizer:
 请将以上摘要整合为一篇完整的人物画像报告。
 格式要求：包含引言、各章节简要总结、结语。
 严格基于上述摘要和参考来源，不要编造信息。
-在结语部分列出所有参考来源。"""
+在结语部分列出所有参考来源。
+{source_quality_note}"""
 
         print(f"[最终-降级] 调用LLM，prompt={len(prompt)}字，max_tokens=4096")
         final = await self.llm.generate_with_retry(
@@ -588,12 +705,10 @@ class LongContextSynthesizer:
             ])
 
         sources = []
-        for task in sub_tasks:
-            for r in task.search_results:
-                if r.source_url and r.word_count > 100:
-                    item = (r.source_title, r.source_url)
-                    if item not in sources:
-                        sources.append(item)
+        for title, url, _ in self._collect_unique_sources(sub_tasks, min_words=100):
+            item = (title, url)
+            if item not in sources:
+                sources.append(item)
 
         if sources:
             lines.extend(["", "## 参考来源"])
@@ -601,6 +716,137 @@ class LongContextSynthesizer:
                 lines.append(f"{i}. {title} - {url}")
 
         return "\n".join(lines)
+
+    def _build_limited_report(self, report: ResearchReport) -> str:
+        """资料稀少时输出更紧凑、更诚实的有限资料版报告。"""
+        lines = [f"# {report.topic} 有限资料报告", ""]
+        lines.append("## 已确认信息")
+
+        confirmed = 0
+        for task in report.sub_tasks:
+            if task.summary:
+                confirmed += 1
+                lines.append(f"- {task.description}：{task.summary}")
+
+        if confirmed == 0:
+            lines.append("- 暂未获得足以支撑人物画像的可靠公开资料。")
+
+        lines.extend([
+            "",
+            "## 资料边界",
+            "- 当前有效素材主要来自单一来源或少量重复来源，交叉验证能力有限。",
+            "- 报告只应视为有限资料整理，不宜视为完整人物画像。",
+        ])
+
+        sources = []
+        for title, url, _ in self._collect_unique_sources(report.sub_tasks, min_words=100):
+            item = (title, url)
+            if item not in sources:
+                sources.append(item)
+        if sources:
+            lines.extend(["", "## 参考来源"])
+            for i, (title, url) in enumerate(sources, 1):
+                lines.append(f"{i}. {title} - {url}")
+
+        return "\n".join(lines)
+
+    def _build_task_fact_summary(self, task: SubTask) -> str:
+        grouped = {}
+        for fact in task.extracted_facts:
+            grouped.setdefault(fact.field, [])
+            if fact.value not in grouped[fact.field]:
+                grouped[fact.field].append(fact.value)
+        parts = []
+        for field in ["职务", "任职时间", "分管工作", "代表论文", "主持课题", "著作教材", "公开活动", "讲话内容"]:
+            values = grouped.get(field, [])
+            if values:
+                parts.append(f"{field}：{'；'.join(values[:2])}")
+        return "；".join(parts[:4]) or "当前子任务尚未抽取到稳定结构化事实。"
+
+    def _build_field_driven_report(self, report: ResearchReport) -> str:
+        field_order = [
+            "人物", "所属机构", "职务", "任职时间", "分管工作",
+            "代表论文", "主持课题", "著作教材", "公开活动", "讲话内容",
+        ]
+        grouped = {}
+        for fact in report.fact_cards:
+            grouped.setdefault(fact.field, [])
+            if fact.value not in [item.value for item in grouped[fact.field]]:
+                grouped[fact.field].append(fact)
+
+        lines = [f"# {report.topic} 字段驱动报告", ""]
+        lines.append("## 已确认信息")
+        confirmed = 0
+        for field in field_order:
+            facts = grouped.get(field, [])
+            if not facts:
+                continue
+            confirmed += 1
+            values = []
+            for fact in facts[:4]:
+                source = self._normalize_url(fact.source_url)
+                values.append(f"{fact.value}（来源：{fact.source_title or source}）")
+            lines.append(f"- {field}：{'；'.join(values)}")
+
+        if confirmed == 0:
+            lines.append("- 暂未抽取到足够稳定的结构化事实。")
+
+        pending = []
+        for task in report.sub_tasks:
+            for missing in task.missing_aspects:
+                if missing not in pending:
+                    pending.append(missing)
+        lines.extend(["", "## 待核实信息"])
+        if pending:
+            for item in pending[:10]:
+                lines.append(f"- {item}")
+        else:
+            lines.append("- 当前没有明显待核实字段。")
+
+        required_fields = ["职务", "任职时间", "分管工作", "代表论文", "主持课题", "著作教材", "公开活动", "讲话内容"]
+        missing_fields = [field for field in required_fields if field not in grouped]
+        lines.extend(["", "## 未发现字段"])
+        if missing_fields:
+            for field in missing_fields:
+                lines.append(f"- {field}")
+        else:
+            lines.append("- 关键字段均已有一定公开证据。")
+
+        lines.extend([
+            "",
+            "## 检索说明",
+            "- 本报告按结构化事实卡片生成，优先保留可直接核验的信息。",
+            "- 对于未抽取到稳定字段的维度，不做常识性扩写。",
+            "- 若同一字段仅来自单一来源，应视为待进一步交叉验证。",
+        ])
+
+        sources = []
+        for title, url, _ in self._collect_unique_sources(report.sub_tasks, min_words=100):
+            item = (title, url)
+            if item not in sources:
+                sources.append(item)
+        if sources:
+            lines.extend(["", "## 参考来源"])
+            for i, (title, url) in enumerate(sources, 1):
+                lines.append(f"{i}. {title} - {url}")
+
+        return "\n".join(lines)
+
+    def _collect_unique_sources(
+        self, sub_tasks: list[SubTask], min_words: int = 100
+    ) -> list[tuple[str, str, int]]:
+        sources = []
+        seen = set()
+        for task in sub_tasks:
+            for result in task.search_results:
+                if result.word_count < min_words or not result.is_verified:
+                    continue
+                signature = self._result_signature(result)
+                if signature in seen:
+                    continue
+                seen.add(signature)
+                sources.append((result.source_title, self._normalize_url(result.source_url), result.word_count))
+        return sources
 
     async def _multi_agent_debate(
         self, topic: str, report: str, sub_tasks: list[SubTask]

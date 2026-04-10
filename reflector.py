@@ -14,6 +14,9 @@ class ReflectionResult:
     sufficiency: float = 0.0
     consistency: float = 0.0
     relevance: float = 0.0
+    failure_type: str = "unknown"
+    recommended_source_types: list[str] = None
+    next_actions: list[str] = None
 
 
 REFLECTOR_SYSTEM_PROMPT = """你是一个严谨的研究质量评估专家。你需要从三个维度评估搜索结果的质量：
@@ -75,6 +78,9 @@ class ReflectionEngine:
                 assessment="无搜索结果，需要重新搜索",
                 missing_aspects=["无有效搜索结果"],
                 suggested_search_focus="更换搜索词和来源",
+                failure_type="no_results",
+                recommended_source_types=["official_pages", "profile_pages", "news", "pdf"],
+                next_actions=["切换搜索词", "扩大来源范围"],
             )
 
         # 准备评估内容
@@ -145,6 +151,9 @@ class ReflectionEngine:
                 sufficiency=sufficiency,
                 consistency=consistency,
                 relevance=relevance,
+                failure_type=self._infer_failure_type(subtask, assessment, missing_aspects),
+                recommended_source_types=self._recommend_source_types(subtask, assessment, missing_aspects),
+                next_actions=self._recommend_next_actions(subtask, assessment, missing_aspects),
             )
 
         except Exception as e:
@@ -201,7 +210,71 @@ class ReflectionEngine:
             sufficiency=0.3,
             consistency=0.4,
             relevance=0.4,
+            failure_type="insufficient_fields",
+            recommended_source_types=["official_pages", "profile_pages", "news"],
+            next_actions=["扩大来源范围", "补充更具体搜索词"],
         )
+
+    def _infer_failure_type(
+        self, subtask: SubTask, assessment: str, missing_aspects: list[str]
+    ) -> str:
+        text = f"{assessment} {' '.join(missing_aspects)}"
+        if not subtask.search_results:
+            return "no_results"
+        if any(term in text for term in ["错误人物", "无关", "而非目标人物", "错人"]):
+            return "wrong_person"
+        domains = {r.source_url for r in subtask.search_results if r.word_count > 100}
+        if len(domains) <= 1:
+            return "single_source_only"
+        return "insufficient_fields"
+
+    def _recommend_source_types(
+        self, subtask: SubTask, assessment: str, missing_aspects: list[str]
+    ) -> list[str]:
+        failure_type = self._infer_failure_type(subtask, assessment, missing_aspects)
+        text = f"{assessment} {' '.join(missing_aspects)}"
+        mapping = {
+            "no_results": ["official_pages", "profile_pages", "news", "pdf"],
+            "wrong_person": ["official_pages", "directory_pages"],
+            "single_source_only": ["official_pages", "directory_pages", "internal_news", "reports", "minutes", "research_pages", "pdf"],
+            "insufficient_fields": ["profile_pages", "official_pages", "pdf"],
+        }
+        sources = mapping.get(failure_type, ["official_pages", "profile_pages"])
+        if any(term in text for term in ["分管", "职责", "领导分工", "工作报告"]):
+            sources = ["official_pages", "reports", "minutes", "internal_news"] + sources
+        if any(term in text for term in ["讲话", "发言", "致辞", "会议纪要"]):
+            sources = ["minutes", "internal_news", "official_pages"] + sources
+        if any(term in text for term in ["论文", "课题", "项目", "成果", "教材", "著作"]):
+            sources = ["research_pages", "pdf", "official_pages"] + sources
+        merged = []
+        for source in sources:
+            if source not in merged:
+                merged.append(source)
+        return merged[:6]
+
+    def _recommend_next_actions(
+        self, subtask: SubTask, assessment: str, missing_aspects: list[str]
+    ) -> list[str]:
+        failure_type = self._infer_failure_type(subtask, assessment, missing_aspects)
+        text = f"{assessment} {' '.join(missing_aspects)}"
+        mapping = {
+            "no_results": ["切换搜索策略", "加入站点定向词", "缩短并聚焦搜索词"],
+            "wrong_person": ["启用强约束检索", "要求姓名与上下文共现"],
+            "single_source_only": ["优先补充独立来源", "避免重复抓取同一页面"],
+            "insufficient_fields": ["围绕缺失字段补搜", "优先补充权威来源"],
+        }
+        actions = mapping.get(failure_type, ["补充更多来源"])
+        if any(term in text for term in ["分管", "职责", "领导分工"]):
+            actions = ["切换到领导分工/工作报告/校内新闻渠道"] + actions
+        if any(term in text for term in ["讲话", "发言", "致辞", "会议纪要"]):
+            actions = ["切换到讲话稿/会议纪要/活动新闻渠道"] + actions
+        if any(term in text for term in ["论文", "课题", "项目", "著作", "教材"]):
+            actions = ["切换到科研成果页/PDF/课题渠道"] + actions
+        merged = []
+        for action in actions:
+            if action not in merged:
+                merged.append(action)
+        return merged[:5]
 
     def should_continue_search(
         self,

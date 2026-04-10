@@ -3,13 +3,14 @@
 架构：SearXNG (URL发现) → Firecrawl (内容抓取)
 """
 import asyncio
+import hashlib
 import httpx
 import re
 from datetime import datetime
 from typing import Optional
 from urllib.parse import quote, urlparse
 from config import settings
-from models import SearchResult
+from models import FactCard, SearchResult
 
 
 # 域名质量评分（>= 5 才算优质；开放域发现时临时放宽到 >= 3）
@@ -130,7 +131,14 @@ class RetrievalEngine:
         except Exception:
             return url
 
-    async def search(self, query: str, num_results: int = 8) -> list[SearchResult]:
+    async def search(
+        self,
+        query: str,
+        num_results: int = 8,
+        *,
+        target_name: Optional[str] = None,
+        context_terms: Optional[list[str]] = None,
+    ) -> list[SearchResult]:
         """
         URL 发现策略（多源扩展）：
         1. SearXNG 搜索（优先）
@@ -188,10 +196,10 @@ class RetrievalEngine:
         filtered = [r for r in unique_results if self._get_domain_score(r.source_url) >= 5]
 
         # 进一步过滤：结果必须在 snippet/title 中包含人名或其变体
-        person_name = query.split()[0] if query.split() else query
+        person_name = target_name or (query.split()[-1] if query.split() else query)
         relevant, rejected = [], []
         for r in filtered:
-            if self._is_person_search_hit(r, person_name):
+            if self._is_person_search_hit(r, person_name, context_terms or []):
                 relevant.append(r)
             else:
                 rejected.append(r)
@@ -517,7 +525,10 @@ class RetrievalEngine:
         return results
 
     async def fetch_full_content(
-        self, search_result: SearchResult, person_name: Optional[str] = None
+        self,
+        search_result: SearchResult,
+        person_name: Optional[str] = None,
+        context_terms: Optional[list[str]] = None,
     ) -> SearchResult:
         """
         内容抓取策略：
@@ -564,9 +575,22 @@ class RetrievalEngine:
                     search_result.word_count = 0
                     search_result.is_verified = False
                     return search_result
+                if context_terms and not self._matches_any_context(content, search_result, context_terms):
+                    print(f"    ↳ 内容验证失败：正文未体现限定上下文 {context_terms}")
+                    search_result.content_full = ""
+                    search_result.word_count = 0
+                    search_result.is_verified = False
+                    return search_result
                 search_result.content_full = content[:15000]
                 search_result.word_count = len(content)
                 search_result.is_verified = True
+                search_result.content_hash = self._build_content_hash(content)
+                search_result.extracted_facts = self._extract_structured_facts(
+                    search_result,
+                    content,
+                    person_name,
+                    context_terms or [],
+                )
                 print(f"    ↳ Wikipedia API 成功({len(content)}字)")
                 return search_result
             # REST API 失败，fallback 到 Firecrawl
@@ -579,9 +603,22 @@ class RetrievalEngine:
                     search_result.word_count = 0
                     search_result.is_verified = False
                     return search_result
+                if context_terms and not self._matches_any_context(content2, search_result, context_terms):
+                    print(f"    ↳ 内容验证失败：Wikipedia fallback 未体现限定上下文 {context_terms}")
+                    search_result.content_full = ""
+                    search_result.word_count = 0
+                    search_result.is_verified = False
+                    return search_result
                 search_result.content_full = content2[:10000]
                 search_result.word_count = len(content2)
                 search_result.is_verified = True
+                search_result.content_hash = self._build_content_hash(content2)
+                search_result.extracted_facts = self._extract_structured_facts(
+                    search_result,
+                    content2,
+                    person_name,
+                    context_terms or [],
+                )
                 print(f"    ↳ Firecrawl fallback 成功({len(content2)}字)")
                 return search_result
         else:
@@ -596,9 +633,22 @@ class RetrievalEngine:
                     search_result.word_count = 0
                     search_result.is_verified = False
                     return search_result
+                if context_terms and not self._matches_any_context(content, search_result, context_terms):
+                    print(f"    ↳ 内容验证失败：正文未体现限定上下文 {context_terms}")
+                    search_result.content_full = ""
+                    search_result.word_count = 0
+                    search_result.is_verified = False
+                    return search_result
                 search_result.content_full = content[:10000]
                 search_result.word_count = len(content)
                 search_result.is_verified = True
+                search_result.content_hash = self._build_content_hash(content)
+                search_result.extracted_facts = self._extract_structured_facts(
+                    search_result,
+                    content,
+                    person_name,
+                    context_terms or [],
+                )
                 print(f"    ↳ Firecrawl 成功({len(content)}字)")
                 return search_result
 
@@ -1007,7 +1057,9 @@ class RetrievalEngine:
             key in domain for key in ("wikipedia.org", "baike.baidu.com", "wiki.y.qq.com")
         )
 
-    def _is_person_search_hit(self, result: SearchResult, person_name: str) -> bool:
+    def _is_person_search_hit(
+        self, result: SearchResult, person_name: str, context_terms: list[str]
+    ) -> bool:
         """
         搜索阶段的人物相关性判定。
         百科类结果要求标题或 URL 直接命中目标人物，避免 snippet 带出错人页面。
@@ -1020,11 +1072,24 @@ class RetrievalEngine:
             title_name = self._extract_name_from_url(url) if "wikipedia.org" in url else title
             return self._matches_target_person(title_name, person_name) or self._matches_target_person(title, person_name)
 
-        return (
+        person_hit = (
             self._matches_target_person(title, person_name)
             or self._matches_target_person(snippet, person_name)
             or self._matches_target_person(url, person_name)
         )
+        if not person_hit:
+            return False
+
+        if not context_terms:
+            return True
+
+        context_hit = any(
+            self._matches_target_person(title, term)
+            or self._matches_target_person(snippet, term)
+            or self._matches_target_person(url, term)
+            for term in context_terms
+        )
+        return context_hit
 
     def _is_relevant_person_page(
         self, search_result: SearchResult, content: str, person_name: str
@@ -1042,3 +1107,118 @@ class RetrievalEngine:
             if text
         ]
         return any(self._matches_target_person(text, person_name) for text in normalized_haystacks)
+
+    def _matches_any_context(
+        self, content: str, search_result: SearchResult, context_terms: list[str]
+    ) -> bool:
+        haystacks = [
+            search_result.source_title or "",
+            search_result.content_snippet or "",
+            content[:2500],
+            search_result.source_url or "",
+        ]
+        return any(
+            self._matches_target_person(text, term)
+            for term in context_terms
+            for text in haystacks
+        )
+
+    def _build_content_hash(self, content: str) -> str:
+        normalized = re.sub(r"\s+", " ", (content or "")).strip()
+        return hashlib.sha1(normalized[:4000].encode("utf-8", errors="ignore")).hexdigest()
+
+    def _extract_structured_facts(
+        self,
+        search_result: SearchResult,
+        content: str,
+        person_name: Optional[str],
+        context_terms: list[str],
+    ) -> list[FactCard]:
+        text = (content or "").strip()
+        if not text:
+            return []
+
+        title = search_result.source_title or ""
+        combined = f"{title}\n{text[:8000]}"
+        sentences = [
+            s.strip()
+            for s in re.split(r"[。\n；!？]", combined)
+            if s and len(s.strip()) >= 8
+        ]
+
+        facts: list[FactCard] = []
+        seen = set()
+
+        def add_fact(field: str, value: str, evidence: str, confidence: float = 0.6):
+            value = re.sub(r"\s+", " ", (value or "")).strip(" ：:;，,")
+            evidence = re.sub(r"\s+", " ", (evidence or "")).strip()
+            if not value or len(value) < 2:
+                return
+            signature = (field, value)
+            if signature in seen:
+                return
+            seen.add(signature)
+            facts.append(
+                FactCard(
+                    field=field,
+                    value=value[:120],
+                    evidence=evidence[:200],
+                    source_title=search_result.source_title,
+                    source_url=search_result.source_url,
+                    confidence=confidence,
+                )
+            )
+
+        if person_name:
+            add_fact("人物", person_name, title or text[:120], 1.0)
+
+        for term in context_terms[:3]:
+            if term and (term in combined):
+                add_fact("所属机构", term, title or term, 0.9)
+
+        role_patterns = [
+            r"(?:现任|曾任|任)\s*([^，。；]{2,30}(?:校长|院长|书记|副校长|副院长|主任医师|教授|主任|董事长|总经理|专家))",
+            r"([^，。；]{2,30}(?:校长|院长|书记|副校长|副院长|主任医师|教授|主任|董事长|总经理|专家))",
+        ]
+        time_patterns = [
+            r"((?:19|20)\d{2}年(?:\d{1,2}月)?(?:至今|起|以来))",
+            r"((?:19|20)\d{2}年(?:\d{1,2}月)?至(?:19|20)\d{2}年(?:\d{1,2}月)?)",
+        ]
+
+        field_keyword_rules = {
+            "分管工作": lambda s: any(keyword in s for keyword in ["分管", "负责", "主持工作", "全面工作", "协助", "联系"]),
+            "代表论文": lambda s: ("论文" in s) or ("发表于" in s) or ("发表" in s and "论文" in s),
+            "主持课题": lambda s: "主持" in s and any(keyword in s for keyword in ["课题", "项目", "基金"]),
+            "著作教材": lambda s: any(keyword in s for keyword in ["著作", "教材", "专著", "出版"]),
+            "公开活动": lambda s: any(keyword in s for keyword in ["出席", "参加", "调研", "考察", "会议", "论坛", "活动"]),
+            "讲话内容": lambda s: any(keyword in s for keyword in ["讲话", "指出", "强调", "表示", "致辞", "发言"]),
+        }
+
+        carry_context = 0
+        for sentence in sentences[:120]:
+            sentence_has_context = (
+                (person_name and person_name in sentence)
+                or any(term in sentence for term in context_terms)
+            )
+            if sentence_has_context:
+                carry_context = 2
+            elif carry_context > 0:
+                carry_context -= 1
+            else:
+                continue
+
+            for pattern in role_patterns:
+                match = re.search(pattern, sentence)
+                if match:
+                    add_fact("职务", match.group(1), sentence, 0.85)
+                    break
+
+            for pattern in time_patterns:
+                for match in re.finditer(pattern, sentence):
+                    add_fact("任职时间", match.group(1), sentence, 0.75)
+
+            for field, matcher in field_keyword_rules.items():
+                if matcher(sentence):
+                    add_fact(field, sentence, sentence, 0.65)
+
+        return facts[:18]
